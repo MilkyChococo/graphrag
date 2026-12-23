@@ -12,6 +12,7 @@ import subprocess
 import sys
 from collections import OrderedDict
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -825,18 +826,17 @@ def retrieve_local_hf_context(
     return ranked[: max(1, retrieval_top_k)]
 
 
-def build_local_hf_graphrag_prompt(
-    *,
-    question: str,
-    retrieved_items: list[dict[str, Any]],
-) -> str:
+def format_retrieved_context(retrieved_items: list[dict[str, Any]]) -> str:
     context_blocks: list[str] = []
     for rank, item in enumerate(retrieved_items, start=1):
         context_blocks.append(
             f"[Context {rank}] {item['kind']} | score={item['score']:.3f}\n{item['text']}"
         )
 
-    retrieved_context = "\n\n".join(context_blocks).strip()
+    return "\n\n".join(context_blocks).strip()
+
+
+def build_local_hf_graphrag_prompt(*, question: str, retrieved_context: str) -> str:
     return (
         f"{LOCAL_HF_GRAPHRAG_SYSTEM_PROMPT}\n\n"
         f"Retrieved context:\n{retrieved_context}\n\n"
@@ -1096,6 +1096,7 @@ async def answer_with_graphrag(
     temperature: float,
     max_new_tokens: int,
     embedding_device: str,
+    include_context: bool = False,
 ) -> dict[str, Any]:
     workspace_root = resolve_workspace(byog_root.resolve(), image_id)
     fallback_reason: str | None = None
@@ -1109,24 +1110,31 @@ async def answer_with_graphrag(
             continue
         methods_to_try.append(method)
 
+    retrieval_ms = 0.0
     for method in methods_to_try:
         try:
             if backend == "local_hf":
                 image_path = resolve_image_path(images_root, image_id)
-                retrieved_items = await asyncio.to_thread(
-                    retrieve_local_hf_context,
-                    image_id=image_id,
-                    workspace_root=workspace_root,
-                    semantic_root=semantic_root.resolve(),
-                    question=question,
-                    query_method=method,
-                    embedding_model_name=embedding_model_name,
-                    retrieval_top_k=retrieval_top_k,
-                    embedding_device=embedding_device,
-                )
+                started = perf_counter()
+                try:
+                    retrieved_items = await asyncio.to_thread(
+                        retrieve_local_hf_context,
+                        image_id=image_id,
+                        workspace_root=workspace_root,
+                        semantic_root=semantic_root.resolve(),
+                        question=question,
+                        query_method=method,
+                        embedding_model_name=embedding_model_name,
+                        retrieval_top_k=retrieval_top_k,
+                        embedding_device=embedding_device,
+                    )
+                finally:
+                    # Include failed retrieval attempts before a fallback.
+                    retrieval_ms += (perf_counter() - started) * 1000
+                retrieved_context = format_retrieved_context(retrieved_items)
                 prompt_override = build_local_hf_graphrag_prompt(
                     question=question,
-                    retrieved_items=retrieved_items,
+                    retrieved_context=retrieved_context,
                 )
                 answer = await asyncio.to_thread(
                     _generate_with_local_qwen,
@@ -1168,6 +1176,8 @@ async def answer_with_graphrag(
                 "fallback_reason": fallback_reason,
                 "index_built": index_built,
                 "graphrag_backend": backend,
+                "retrieval_latency_ms": retrieval_ms if backend == "local_hf" else None,
+                **({"retrieved_context": retrieved_context} if include_context and backend == "local_hf" else {}),
             }
         except Exception as exc:
             if method == fallback_query_method:

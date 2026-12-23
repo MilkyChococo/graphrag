@@ -7,6 +7,8 @@ import sys
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
+from statistics import mean
+from time import perf_counter
 from typing import Any
 
 from tqdm import tqdm
@@ -270,6 +272,27 @@ async def main_async() -> None:
     cache_hits = 0
     index_builds = sum(1 for record in existing_records if record.get("index_built"))
 
+    latency_path = args.output_jsonl.resolve().with_suffix(".latency.jsonl")
+    latency_records = []
+    if args.resume and completed_ids:
+        _, latency_records = load_completed_records(latency_path)
+    elif latency_path.exists():
+        latency_path.write_text("", encoding="utf-8")
+
+    local_hf = args.graphrag_backend == "local_hf"
+    devices = ()
+    if annotation_records and local_hf:
+        import torch
+
+        # Load both cached runtimes before measuring online latency.
+        graphrag_answer.init_local_embedding_runtime(
+            model_name=args.graphrag_embedding_model,
+            device_preference=args.embedding_device,
+        )
+        _, processor = graphrag_answer.init_local_qwen_runtime(args.graphrag_completion_model)
+        if torch.cuda.is_available():
+            devices = range(torch.cuda.device_count())
+
     progress = tqdm(
         annotation_records,
         desc="GraphRAG test inference",
@@ -294,6 +317,8 @@ async def main_async() -> None:
                 "query_method_requested": args.query_method,
                 "query_method_used": cached["query_method_used"],
                 "cache_hit": True,
+                "retrieval_latency_ms": None,
+                "end_to_end_latency_ms": None,
                 "fallback_reason": cached.get("fallback_reason"),
                 "workspace_root": cached.get("workspace_root"),
                 "index_built": False,
@@ -317,6 +342,10 @@ async def main_async() -> None:
             )
             continue
 
+        for device in devices:
+            torch.cuda.synchronize(device)
+            torch.cuda.reset_peak_memory_stats(device)
+        started = perf_counter()
         result = await graphrag_answer.answer_with_graphrag(
             image_id=image_id,
             question=question,
@@ -335,7 +364,26 @@ async def main_async() -> None:
             temperature=args.temperature,
             max_new_tokens=args.max_new_tokens,
             embedding_device=args.embedding_device,
+            include_context=local_hf,
         )
+        for device in devices:
+            torch.cuda.synchronize(device)
+        elapsed_ms = (perf_counter() - started) * 1000
+        peaks = {str(d): torch.cuda.max_memory_allocated(d) / 2**20 for d in devices}
+        context_tokens = None
+        if local_hf:
+            context_tokens = len(processor.tokenizer.encode(
+                result["retrieved_context"], add_special_tokens=False
+            ))
+        metrics = {
+            "annotation_id": annotation_id,
+            "image_id": image_id,
+            "retrieval_latency_ms": result["retrieval_latency_ms"],
+            "retrieved_context_tokens": context_tokens,
+            "peak_gpu_memory_mib": max(peaks.values(), default=None),
+            "peak_gpu_memory_mib_by_device": peaks,
+            "end_to_end_latency_ms": elapsed_ms,
+        }
 
         payload = {
             "annotation_id": annotation_id,
@@ -346,6 +394,8 @@ async def main_async() -> None:
             "query_method_requested": args.query_method,
             "query_method_used": result["query_method_used"],
             "cache_hit": False,
+            "retrieval_latency_ms": result["retrieval_latency_ms"],
+            "end_to_end_latency_ms": elapsed_ms,
             "fallback_reason": result.get("fallback_reason"),
             "workspace_root": result["workspace_root"],
             "index_built": bool(result.get("index_built")),
@@ -353,6 +403,8 @@ async def main_async() -> None:
             "created_at": now_iso(),
         }
         append_jsonl(args.output_jsonl.resolve(), payload)
+        append_jsonl(latency_path, metrics)
+        latency_records.append(metrics)
         existing_records.append(payload)
         write_submission_checkpoint(
             source_payload=source_payload,
@@ -371,6 +423,9 @@ async def main_async() -> None:
         if payload["index_built"]:
             index_builds += 1
         progress.set_postfix(
+            e2e_ms=round(elapsed_ms, 1),
+            retrieval_ms=round(payload["retrieval_latency_ms"], 1)
+            if payload["retrieval_latency_ms"] is not None else "N/A",
             graphrag=used_method_counts["graphrag"],
             local=query_method_counts["local"],
             basic=query_method_counts["basic"],
@@ -386,7 +441,25 @@ async def main_async() -> None:
         output_path=args.output_submission.resolve(),
     )
 
+    # Old checkpoints and cached answers do not have timing samples.
+    latency_summary = {}
+    for metric in ("retrieval_latency_ms", "end_to_end_latency_ms"):
+        samples = [
+            row[metric] for row in existing_records
+            if not row.get("cache_hit") and row.get(metric) is not None
+        ]
+        latency_summary[f"{metric}_count"] = len(samples)
+        latency_summary[f"mean_{metric}"] = mean(samples) if samples else None
+
+    tokens = [r["retrieved_context_tokens"] for r in latency_records if r.get("retrieved_context_tokens") is not None]
+    peaks_mib = [r["peak_gpu_memory_mib"] for r in latency_records if r.get("peak_gpu_memory_mib") is not None]
     summary = {
+        **latency_summary,
+        "output_latency": str(latency_path),
+        "questions_with_context_tokens": len(tokens),
+        "mean_retrieved_context_tokens": mean(tokens) if tokens else None,
+        "questions_with_gpu_memory": len(peaks_mib),
+        "online_peak_gpu_memory_mib": max(peaks_mib, default=None),
         "created_at": now_iso(),
         "annotations_file": str(args.annotations_file.resolve()),
         "output_jsonl": str(args.output_jsonl.resolve()),
